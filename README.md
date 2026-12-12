@@ -84,9 +84,40 @@ npm run dev                 # http://localhost:5173 (proxies /scan, /ai, /health
 | Method | Path | Body | |
 |---|---|---|---|
 | `GET` | `/health` | | Status, version, whether AI is enabled |
-| `POST` | `/scan/repo` | `{"github_url": "https://github.com/owner/repo"}` | Supports `/tree/<branch>/<path>` and `owner/repo` shorthand; other HTTPS git hosts via shallow clone |
+| `POST` | `/scan/repo` | `{"github_url": "<repository URL>"}` | See supported URL formats below |
 | `POST` | `/scan/upload` | multipart `file` (.zip, ≤300 MB) | |
 | `POST` | `/ai/plan` | `{"report": <scan report without evidence>}` | Migration plan (`source: "ai"` or `"rules"`) |
+
+### Supported repository URLs
+
+| Host | Formats |
+|---|---|
+| GitHub | `https://github.com/owner/repo`, `owner/repo`, `.git` URLs, SSH (`git@github.com:owner/repo.git`), `/tree/<branch>/<folder>`, `/blob/<branch>/<file>`, `/commit/<sha>`; branch names containing `/` are resolved automatically |
+| GitLab | `https://gitlab.com/group/subgroup/project`, `/-/tree/<branch>/<folder>` (folder filtered server-side) |
+| Bitbucket | `https://bitbucket.org/owner/repo`, `/src/<branch>` |
+| Other Git hosts | Any public `https://` Git URL, via a shallow clone |
+
+Private GitHub repositories can be scanned when `GITHUB_TOKEN` is set on the server (a fine-grained token with read-only *Contents* access).
+Very large repositories are scanned up to the configured limits and the report is marked as partial.
+
+### Limits
+
+Defaults are sized for a 512 MB container and can be changed with environment variables.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_ARCHIVE_MB` | 500 | Compressed archive bytes read before stopping (partial report) |
+| `MAX_TEXT_MB` | 80 | Source text kept in memory |
+| `MAX_FILES` | 15000 | Files scanned |
+
+Benchmarks on a laptop (Render's free tier has a fraction of one CPU, so expect slower analysis there):
+
+| Repository | Files scanned | Time | Peak memory |
+|---|---|---|---|
+| juice-shop/juice-shop | 576 | 8.5 s | 72 MB |
+| django/django | 804 | 5.1 s | 91 MB |
+| openssl/openssl | 2,236 | 22 s | 119 MB |
+| kubernetes/kubernetes | 7,830 | 22 s | 166 MB |
 
 ## Project layout
 
@@ -107,8 +138,26 @@ testcode/            Sample vulnerable file (UTF-16 encoded)
 
 ## Deployment
 
+### Frontend (GitHub Pages)
+
 The GitHub Actions workflow runs the backend tests and the frontend lint, then deploys the frontend to GitHub Pages.
-Set the `VITE_API_URL` repository secret to your backend URL (any host that runs `uvicorn main:app`, e.g. Render or Railway).
+Set the `VITE_API_URL` repository secret to the backend URL.
+
+### Backend (Render)
+
+`render.yaml` describes the service. For an existing Render service, confirm these settings:
+
+| Setting | Value |
+|---|---|
+| Root directory | `backend` |
+| Build command | `pip install -r requirements.txt` |
+| Start command | `uvicorn main:app --host 0.0.0.0 --port $PORT` |
+| Health check path | `/health` |
+| Environment | `PYTHON_VERSION=3.12.8`, optional `GROQ_API_KEY`, `GITHUB_TOKEN` |
+| Auto-deploy | On, branch `main` |
+
+After deploying, `GET /health` should return `"version": "2.0.0"`. The frontend warns when it is connected to an older backend.
+On the free tier the service sleeps when idle, so the first request after a pause can take up to a minute.
 
 ## References
 

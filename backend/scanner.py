@@ -92,15 +92,17 @@ def file_kind(path: str) -> str | None:
     return None
 
 
-_SKIP_DIR_RE = re.compile(r"^(?:tests?|testing|test[_\-.]\w*|\w*[_\-.]tests?|\w*vectors?|fixtures?|examples?|samples?|benchmarks?|docs?|__mocks__|mocks?|i18n|l10n|locales?|translations?)$")
+_SKIP_DIR_RE = re.compile(r"^(?:tests?|testing|test[_\-.]\w*|\w*[_\-.]tests?|\w*vectors?|fixtures?|examples?|samples?|benchmarks?|docs?|__mocks__|mocks?|i18n|l10n|locales?|translations?|generated|__generated__|gen-?go)$")
 # unit-test files that live next to sources (fake credentials, deliberate weak crypto)
+# machine-generated code (protobuf, k8s deepcopy, OpenAPI clients ...)
+_GENERATED_RE = re.compile(r"(?:^zz_generated|\.pb(?:\.gw)?\.go$|_pb2(?:_grpc)?\.py$|\.pb\.(?:cc|h)$|[._]generated\.\w+$|\.g\.dart$|\.designer\.cs$)")
 _TEST_FILE_RE = re.compile(r"(?:\.(?:spec|test)\.[cm]?[jt]sx?|_test\.(?:go|py|rb|exs?)|^test_\w+\.py|Tests?\.(?:java|kt|cs|swift)|_spec\.rb)$")
 
 
 def should_skip_path(path: str) -> bool:
     norm = path.replace("\\", "/")
     parts = norm.lower().split("/")
-    if _TEST_FILE_RE.search(parts[-1]) or _TEST_FILE_RE.search(norm.rsplit("/", 1)[-1]):
+    if _TEST_FILE_RE.search(parts[-1]) or _TEST_FILE_RE.search(norm.rsplit("/", 1)[-1]) or _GENERATED_RE.search(parts[-1]):
         return True
     return any(p in SKIP_DIRS or _SKIP_DIR_RE.match(p) for p in parts[:-1])
 

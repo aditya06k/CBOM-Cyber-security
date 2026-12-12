@@ -37,6 +37,11 @@ export default function Scanning({ target }) {
             </li>
           ))}
         </ol>
+        {elapsed > 20 && (
+          <p className="mt-5 border-t border-slate-100 pt-4 text-xs leading-relaxed text-slate-500">
+            Large repositories take longer, and a sleeping free-tier server needs up to a minute to start. The scan keeps running.
+          </p>
+        )}
       </div>
     </div>
   );

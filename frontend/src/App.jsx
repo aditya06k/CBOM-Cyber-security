@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { health, migrationPlan, scanRepo, scanZip } from "./lib/api";
+import { REQUIRED_API, health, migrationPlan, scanRepo, scanZip } from "./lib/api";
+import ErrorBoundary from "./components/ErrorBoundary";
 import { exportCbom, exportCsv, fmtMs } from "./lib/meta";
 import Inventory, { Drawer } from "./components/Inventory";
 import Landing from "./components/Landing";
@@ -20,7 +21,16 @@ export default function App() {
   const [plan, setPlan] = useState({ data: null, loading: false, error: null });
   const [api, setApi] = useState(null);
 
-  useEffect(() => { health().then(setApi).catch(() => setApi({ status: "down" })); }, []);
+  useEffect(() => {
+    // free-tier hosts sleep when idle; flag a slow first response as "waking up"
+    const slow = setTimeout(() => setApi((a) => a ?? { status: "waking" }), 2500);
+    health()
+      .then((h) => setApi({ ...h, outdated: !h.version || parseInt(h.version, 10) < REQUIRED_API }))
+      .catch(() => setApi({ status: "down" }))
+      .finally(() => clearTimeout(slow));
+    return () => clearTimeout(slow);
+  }, []);
+  const reset = () => { setPhase("idle"); setReport(null); setOpen(null); };
 
   const loadPlan = useCallback((r) => {
     setPlan({ data: null, loading: true, error: null });
@@ -50,25 +60,36 @@ export default function App() {
     <div className="min-h-screen">
       <header className="no-print sticky top-0 z-30 border-b border-white/10 bg-ink text-white">
         <div className="mx-auto flex h-14 max-w-7xl items-center gap-4 px-4 sm:px-6">
-          <button onClick={() => { setPhase("idle"); setReport(null); }} className="flex items-center gap-2.5">
+          <button onClick={reset} className="flex items-center gap-2.5">
             <span className="flex h-7 w-7 items-center justify-center rounded-md bg-brand"><Icon.Shield className="h-4 w-4" /></span>
             <span className="text-sm font-semibold tracking-tight">CryptoPulse</span>
             <span className="hidden rounded border border-white/15 px-1.5 py-px text-[10px] font-medium uppercase tracking-wider text-slate-300 sm:inline">CBOM</span>
           </button>
           <div className="ml-auto flex items-center gap-3 text-xs text-slate-300">
             {api && (
-              <span className="hidden items-center gap-1.5 sm:flex" title={api.status === "ok" ? `API v${api.version}` : "API unreachable"}>
-                <span className={`h-1.5 w-1.5 rounded-full ${api.status === "ok" ? "bg-emerald-400" : "bg-red-400"}`} />
-                {api.status === "ok" ? (api.ai_enabled ? "API online · AI enabled" : "API online · rule-based plans") : "API offline"}
+              <span className="hidden items-center gap-1.5 sm:flex" title={api.version ? `API v${api.version}` : ""}>
+                <span className={`h-1.5 w-1.5 rounded-full ${api.status === "ok" && !api.outdated ? "bg-emerald-400" : api.status === "waking" ? "animate-pulse bg-amber-400" : "bg-red-400"}`} />
+                {api.status === "waking" ? "Waking up server…" : api.status !== "ok" ? "API offline" : api.outdated ? "API outdated"
+                  : api.ai_enabled ? "API online · AI enabled" : "API online · rule-based plans"}
               </span>
             )}
             {phase === "done" && (
-              <button onClick={() => { setPhase("idle"); setReport(null); }} className="rounded-md bg-white/10 px-3 py-1.5 font-medium text-white hover:bg-white/15">New scan</button>
+              <button onClick={reset} className="rounded-md bg-white/10 px-3 py-1.5 font-medium text-white hover:bg-white/15">New scan</button>
             )}
           </div>
         </div>
       </header>
 
+      {api?.outdated && (
+        <div className="no-print border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-center text-sm text-amber-900">
+          The connected backend is running an older version and is not compatible with this interface. Redeploy the backend from the latest commit.
+        </div>
+      )}
+      {api?.status === "waking" && phase === "idle" && (
+        <div className="no-print border-b border-slate-200 bg-white px-4 py-2.5 text-center text-sm text-slate-600">
+          The scanning server is waking up from sleep (free hosting tier). This takes up to a minute the first time.
+        </div>
+      )}
       {phase === "idle" && (
         <Landing busy={false} error={error}
           onScanRepo={(url) => run(url, () => scanRepo(url))}
@@ -77,7 +98,7 @@ export default function App() {
       {phase === "scanning" && <Scanning target={target} />}
 
       {phase === "done" && report && (
-        <>
+        <ErrorBoundary onReset={reset}>
           <div className="border-b border-slate-200 bg-white">
             <div className="mx-auto max-w-7xl px-4 sm:px-6">
               <div className="flex flex-col gap-3 py-5 sm:flex-row sm:items-end sm:justify-between">
@@ -117,7 +138,7 @@ export default function App() {
             {tab === "libraries" && <Libraries libraries={report.libraries} />}
           </main>
           <Drawer key={open?.id} component={open} onClose={() => setOpen(null)} />
-        </>
+        </ErrorBoundary>
       )}
 
       <footer className="no-print mx-auto max-w-7xl px-4 py-8 text-xs text-slate-400 sm:px-6">

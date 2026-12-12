@@ -76,12 +76,41 @@ def test_skip_rules():
 
 @pytest.mark.parametrize("url,expected", [
     ("https://github.com/pyca/cryptography", ("pyca", "cryptography", None, None)),
+    ("https://github.com/pyca/cryptography/", ("pyca", "cryptography", None, None)),
     ("github.com/pyca/cryptography.git", ("pyca", "cryptography", None, None)),
+    ("http://www.github.com/a/b", ("a", "b", None, None)),
+    ("git@github.com:a/b.git", ("a", "b", None, None)),
+    ("ssh://git@github.com/a/b.git", ("a", "b", None, None)),
     ("https://github.com/a/b/tree/dev/src/lib", ("a", "b", "dev", "src/lib")),
+    ("https://github.com/a/b/blob/main/src/x.py", ("a", "b", "main", "src/x.py")),
+    ("https://github.com/a/b/commit/abc123", ("a", "b", "abc123", None)),
+    ("https://github.com/a/b/pulls", ("a", "b", None, None)),
+    ("https://github.com/a/b?tab=readme-ov-file", ("a", "b", None, None)),
     ("a/b", ("a", "b", None, None)),
 ])
 def test_parse_github(url, expected):
     assert parse_github(url) == expected
+
+
+def test_branch_with_slash_candidates():
+    from fetcher import _ref_candidates
+    assert _ref_candidates("feature", "x/src") == [("feature", "x/src"), ("feature/x", "src"), ("feature/x/src", None)]
+
+
+def test_gitlab_and_bitbucket_urls():
+    from fetcher import _BITBUCKET, _GITLAB
+    m = _GITLAB.match("https://gitlab.com/group/sub/proj/-/tree/dev/lib")
+    assert (m["path"], m["ref"], m["sub"]) == ("group/sub/proj", "dev", "lib")
+    assert _GITLAB.match("https://gitlab.com/group/proj.git")["path"] in ("group/proj", "group/proj.git")  # .git stripped in fetch_repo
+    m = _BITBUCKET.match("https://bitbucket.org/o/r/src/main/")
+    assert (m["owner"], m["repo"], m["ref"]) == ("o", "r", "main")
+
+
+def test_generated_and_test_files_skipped():
+    for p in ["api/zz_generated.deepcopy.go", "pkg/x.pb.go", "a/b_pb2.py", "src/a.spec.ts", "x/foo_test.go", "web/src/generated/api.ts"]:
+        assert scanner.should_skip_path(p), p
+    for p in ["src/latest/crypto.py", "src/contest.py", "pkg/generator.go"]:
+        assert not scanner.should_skip_path(p), p
 
 
 def test_parse_rejects_non_github():
