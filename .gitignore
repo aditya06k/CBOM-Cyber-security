@@ -27,3 +27,5 @@ dist/
 # Editor / tooling
 .vscode/
 .idea/
+
+.pytest_cache/

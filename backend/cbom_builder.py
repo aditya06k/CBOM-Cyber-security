@@ -1,111 +1,167 @@
-"""CBOM (Cryptography Bill of Materials) builder."""
+"""Build the scan report and a CycloneDX 1.6 CBOM."""
+
 from __future__ import annotations
 
+import hashlib
+import uuid
+from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Any
+
+from crypto_catalog import CLASSIFICATIONS, KEY, PLAYBOOK, QV, REVIEW, SAFE, WEAK, info
+from risk_scorer import component_score, overall
+
+TOOL = {"vendor": "CryptoPulse", "name": "CryptoPulse CBOM Scanner", "version": "2.0.0"}
+MAX_EVIDENCE = 200          # evidence rows kept per component (counts stay exact)
+_CONF_ORDER = {"high": 3, "medium": 2, "low": 1}
+_CLASS_ORDER = {c: i for i, c in enumerate(CLASSIFICATIONS)}
 
 
-def build_cbom(findings: list[dict[str, Any]], llm_data: dict[str, dict], meta: dict) -> dict:
-	"""Build a CycloneDX-style CBOM from findings and LLM data.
+def build_components(findings: list[dict]) -> list[dict]:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for f in findings:
+        groups[f["algorithm"]].append(f)
 
-	Args:
-		findings: list of finding dicts (must include algorithm, classification, filename,
-			line_number, code_snippet, detection_method, risk_score)
-		llm_data: mapping algorithm -> analysis dict
-		meta: metadata dict, expects keys like `files_scanned`
+    components = []
+    for algo, items in groups.items():
+        meta = info(algo)
+        best = max(items, key=lambda f: _CONF_ORDER[f["confidence"]])["confidence"]
+        weak_key = any(f["weak_key"] for f in items)
+        counted = [f for f in items if f["confidence"] != "low"]
+        informational = not counted
+        files = sorted({f["filename"] for f in counted or items})
+        items.sort(key=lambda f: (-_CONF_ORDER[f["confidence"]], f["filename"], f["line_number"]))
+        notes = []
+        if weak_key:
+            notes.append("Key size below 2048 bits detected: already below NIST's 112-bit minimum (SP 800-131A).")
+        components.append(dict(
+            id=hashlib.sha1(algo.encode()).hexdigest()[:10],
+            name=algo,
+            family=meta["family"],
+            primitive=meta["primitive"],
+            classification=meta["classification"],
+            severity=meta["severity"],
+            risk_score=component_score(meta["severity"], best, weak_key),
+            confidence=best,
+            informational=informational,
+            occurrences=len(counted),
+            mentions=len(items) - len(counted),
+            files=len(files),
+            file_list=files[:50],
+            quantum_level=meta["quantum_level"],
+            replacement=meta["replacement"],
+            standards=meta["standards"],
+            status=meta["status"],
+            deadline=meta["deadline"],
+            rationale=meta["rationale"],
+            playbook=PLAYBOOK.get(meta["primitive"], PLAYBOOK["other"]) if meta["classification"] not in (SAFE,) else [],
+            notes=notes,
+            evidence=[dict(file=f["filename"], line=f["line_number"], snippet=f["code_snippet"],
+                           snippet_start=f["snippet_start"], confidence=f["confidence"],
+                           detection=f["detection_method"], match=f["match"]) for f in items[:MAX_EVIDENCE]],
+        ))
+    components.sort(key=lambda c: (c["informational"], -c["risk_score"], _CLASS_ORDER[c["classification"]], -c["occurrences"]))
+    return components
 
-	Returns:
-		dict representing the CBOM JSON structure described in the spec.
-	"""
-	now = datetime.now(timezone.utc).isoformat()
 
-	# summary counts (per-finding)
-	quantum_vulnerable_count = sum(1 for f in findings if f.get("classification") == "quantum_vulnerable")
-	classically_weak_count = sum(1 for f in findings if f.get("classification") == "classically_weak")
-	quantum_safe_count = sum(1 for f in findings if f.get("classification") == "quantum_safe")
-	key_risk_count = sum(1 for f in findings if f.get("classification") == "key_risk")
-	ml_detected_count = sum(1 for f in findings if f.get("detection_method") == "ml")
+def build_report(findings: list[dict], libraries: list[dict], scan_meta: dict) -> dict:
+    components = build_components(findings)
+    ov = overall(components)
+    active = [c for c in components if not c["informational"]]
 
-	# overall risk score — averaged over unique *algorithms* (not raw findings)
-	# to avoid one noisy file inflating the score.
-	unique_algo_scores: dict[str, float] = {}
-	for f in findings:
-		algo = f.get("algorithm") or f.get("classification", "unknown")
-		rs = float(f.get("risk_score", 0))
-		if algo not in unique_algo_scores or rs > unique_algo_scores[algo]:
-			unique_algo_scores[algo] = rs
-	scores = list(unique_algo_scores.values())
-	overall_risk_score = float(sum(scores) / len(scores)) if scores else 0.0
+    counts = {cls: dict(components=0, occurrences=0) for cls in CLASSIFICATIONS}
+    for c in active:
+        counts[c["classification"]]["components"] += 1
+        counts[c["classification"]]["occurrences"] += c["occurrences"]
 
-	if overall_risk_score > 75:
-		migration_urgency = "critical"
-	elif overall_risk_score > 50:
-		migration_urgency = "high"
-	elif overall_risk_score > 25:
-		migration_urgency = "medium"
-	else:
-		migration_urgency = "low"
+    # file hot-spots: sum of component scores per file, weighted by occurrences (capped)
+    per_file: dict[str, dict] = defaultdict(lambda: dict(score=0, findings=0, worst=0, algorithms=set()))
+    for f in findings:
+        if f["confidence"] == "low":
+            continue
+        sev = info(f["algorithm"])["severity"]
+        pf = per_file[f["filename"]]
+        pf["findings"] += 1
+        pf["worst"] = max(pf["worst"], sev)
+        if sev:
+            pf["algorithms"].add(f["algorithm"])
+    hotspots = sorted(
+        (dict(file=k, findings=v["findings"], worst=v["worst"], algorithms=sorted(v["algorithms"]))
+         for k, v in per_file.items() if v["worst"] > 0),
+        key=lambda x: (-x["worst"], -len(x["algorithms"]), -x["findings"]),
+    )[:10]
 
-	# top risk files by max risk_score
-	file_max: dict[str, float] = {}
-	for f in findings:
-		fn = f.get("filename")
-		rs = float(f.get("risk_score", 0))
-		if fn:
-			file_max[fn] = max(file_max.get(fn, 0.0), rs)
+    deadlines = sorted({c["deadline"] for c in active if c["deadline"] and c["classification"] != SAFE})
+    summary = dict(
+        **ov,
+        counts=counts,
+        total_occurrences=sum(c["occurrences"] for c in active),
+        algorithms_found=len(active),
+        mentions=sum(c["mentions"] for c in components),
+        needs_migration=sum(1 for c in active if c["classification"] in (QV, WEAK, KEY)),
+        hotspots=hotspots,
+        nearest_deadline=deadlines[0] if deadlines else None,
+        pq_libraries=sum(1 for l in libraries if l["post_quantum"]),
+    )
+    report = dict(
+        scan=dict(id=str(uuid.uuid4()), timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                  tool=TOOL, **scan_meta),
+        summary=summary,
+        components=components,
+        libraries=libraries,
+    )
+    report["cbom"] = to_cyclonedx(report)
+    return report
 
-	top_risk_files = [k for k, _ in sorted(file_max.items(), key=lambda x: x[1], reverse=True)][:5]
 
-	# group components by algorithm
-	components: dict[str, dict] = {}
-	for f in findings:
-		algo = f.get("algorithm") or f.get("classification")
-		if not algo:
-			continue
-		comp = components.setdefault(algo, {
-			"type": "component",
-			"name": algo,
-			"classification": f.get("classification"),
-			"risk_score": 0.0,
-			"detection_method": f.get("detection_method"),
-			"occurrences": [],
-			"llm_analysis": llm_data.get(algo, {}),
-		})
+_CDX_PRIMITIVE = {"pke": "pke", "signature": "signature", "key-agree": "key-agree", "kem": "kem", "hash": "hash",
+                  "block-cipher": "block-cipher", "stream-cipher": "stream-cipher", "ae": "ae", "mac": "mac"}
 
-		comp["occurrences"].append(
-			{
-				"filename": f.get("filename"),
-				"line_number": f.get("line_number"),
-				"code_snippet": f.get("code_snippet"),
-			}
-		)
 
-		# keep max risk_score and canonical detection method
-		comp["risk_score"] = max(comp.get("risk_score", 0.0), float(f.get("risk_score", 0.0)))
-		if comp.get("detection_method") != "regex" and f.get("detection_method") == "regex":
-			comp["detection_method"] = "regex"
-
-	cbom = {
-		"bomFormat": "CycloneDX",
-		"specVersion": "1.5",
-		"metadata": {
-			"timestamp": now,
-			"tool": "CryptoPulse v1.0",
-			"files_scanned": int(meta.get("files_scanned", 0)),
-			"total_findings": len(findings),
-		},
-		"summary": {
-			"quantum_vulnerable_count": int(quantum_vulnerable_count),
-			"classically_weak_count": int(classically_weak_count),
-			"quantum_safe_count": int(quantum_safe_count),
-			"key_risk_count": int(key_risk_count),
-			"ml_detected_count": int(ml_detected_count),
-			"overall_risk_score": overall_risk_score,
-			"migration_urgency": migration_urgency,
-			"top_risk_files": top_risk_files,
-		},
-		"components": list(components.values()),
-	}
-
-	return cbom
-
+def to_cyclonedx(report: dict) -> dict:
+    """CycloneDX 1.6 CBOM (cryptographic-asset components with occurrence evidence)."""
+    comps = []
+    for c in report["components"]:
+        if c["informational"]:
+            continue
+        crypto: dict = {}
+        if c["classification"] == KEY:
+            crypto = {"assetType": "related-crypto-material",
+                      "relatedCryptoMaterialProperties": {"type": "private-key" if c["name"] == "Private key" else "secret-key"}}
+        elif c["primitive"] == "other" and c["family"] == "TLS":
+            crypto = {"assetType": "protocol", "protocolProperties": {"type": "tls"}}
+        else:
+            crypto = {"assetType": "algorithm", "algorithmProperties": {
+                "primitive": _CDX_PRIMITIVE.get(c["primitive"], "other"),
+                "nistQuantumSecurityLevel": c["quantum_level"],
+            }}
+        comps.append({
+            "type": "cryptographic-asset",
+            "bom-ref": f"crypto-{c['id']}",
+            "name": c["name"],
+            "cryptoProperties": crypto,
+            "evidence": {"occurrences": [{"location": e["file"], "line": e["line"]}
+                                         for e in c["evidence"] if e["confidence"] != "low"][:100]},
+            "properties": [
+                {"name": "cryptopulse:classification", "value": c["classification"]},
+                {"name": "cryptopulse:riskScore", "value": str(c["risk_score"])},
+                {"name": "cryptopulse:occurrences", "value": str(c["occurrences"])},
+                *([{"name": "cryptopulse:nistReplacement", "value": c["replacement"]}] if c["replacement"] else []),
+            ],
+        })
+    for lib in report["libraries"]:
+        comps.append({"type": "library", "bom-ref": f"lib-{lib['ecosystem']}-{lib['package']}", "name": lib["package"],
+                      "properties": [{"name": "cryptopulse:postQuantum", "value": str(lib["post_quantum"]).lower()},
+                                     {"name": "cryptopulse:status", "value": lib["status"]}]})
+    scan = report["scan"]
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": f"urn:uuid:{scan['id']}",
+        "version": 1,
+        "metadata": {
+            "timestamp": scan["timestamp"],
+            "tools": {"components": [{"type": "application", "author": TOOL["vendor"], "name": TOOL["name"], "version": TOOL["version"]}]},
+            "component": {"type": "application", "name": scan.get("target", "scanned-project"), "bom-ref": "root"},
+        },
+        "components": comps,
+    }
